@@ -416,3 +416,13 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+# Input data and outputs of the experiments
+/data/*
+!/data/species_for_AR_example.h5ad
+/saved_models/
+/result/
+/figures/
+/slurm/
+/wandb/
+/bash/log/
