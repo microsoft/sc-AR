@@ -1,11 +1,21 @@
 """zero_shot_classification.py evaluates the performance of a pre-trained model
-on an unseen dataset without fine-tuning."""
+on an unseen dataset without fine-tuning.
+
+usage (from bash/; the evaluation data are read from ../data/sctab/):
+  python ../eval_scripts/zero_shot_classification.py scVI <model dir> <seed> <output dir>
+      <AR: T|F> <latent dim> <atlas cell count> <model training adata> <alpha> <epochs> [bins]
+e.g. for a checkpoint downloaded from Zenodo:
+  python ../eval_scripts/zero_shot_classification.py scVI <model dir> 42 \
+      ../result/test/sctab/scVI-classification-evals-fig2 T 64 100 \
+      ../data/sctab/bloodbase_100_atlas_seed42_ARTrue_train_adata_2000_2000HVGs.h5ad 0.0001 300
+bash/run_scvi.sh runs this script for the models it trains."""
 from zero_shot_model_evaluators import SCVIZeroShotEvaluator
 from sklearn.model_selection import train_test_split
 from collections import defaultdict
 import anndata as ad
 import pandas as pd
 import scvi
+import json
 import sys
 import os   
 import random
@@ -28,7 +38,11 @@ def get_classification_metrics_df(train_adata_path,
                                   method,
                                   ARtype,
                                   latent_dim,
-                                  Atlas_cell_count):
+                                  Atlas_cell_count,
+                                  alpha,
+                                  balancing_method,
+                                  epoch_num,
+                                  bins):
     metrics_dict = defaultdict(list)
 
     if method == "scVI":
@@ -50,7 +64,10 @@ def get_classification_metrics_df(train_adata_path,
     classification_metrics["ARtype"] = ARtype
     classification_metrics["latent_dim"] = latent_dim
     classification_metrics["Atlas_cell_count"] = Atlas_cell_count
-
+    classification_metrics["alpha"] = alpha
+    classification_metrics["balancing_method"] = balancing_method
+    classification_metrics["epoch_num"] = epoch_num
+    classification_metrics["bins"] = bins
     for key in classification_metrics:
         metrics_dict[key].append(classification_metrics[key])
 
@@ -80,7 +97,20 @@ def main():
     latent_dim = sys.argv[6]
     Atlas_cell_count = sys.argv[7]
     train_adata_path = sys.argv[8]
+    alpha = sys.argv[9]
+    epoch_num = sys.argv[10]
+    bins = sys.argv[11] if len(sys.argv) > 11 else "100"
 
+    balancing_method = ''
+    # model_path = <run_dir>/best; the run's config.json holds the balancing method
+    config_file = os.path.join(os.path.dirname(os.path.normpath(model_path)), "config.json")
+    if os.path.exists(config_file):
+        with open(config_file) as f:
+            balancing_method = json.load(f)["balancing_method"] or ''
+    elif "class_balancing" in model_path:
+        balancing_method = "class_balancing"
+    elif "geometric_sketching" in model_path:
+        balancing_method = "geometric_sketching"
 
     print(sys.argv)
     
@@ -113,11 +143,19 @@ def main():
             method,
             ARtype,
             latent_dim,
-            Atlas_cell_count)
+            Atlas_cell_count,
+            alpha,
+            balancing_method,
+            epoch_num,
+            bins)
 
         dataset_name = os.path.basename(dataset_name)
 
-        metrics_csv = f"zero_shot_classification_metrics_{method}_{dataset_name}_seed_{seed}_ARtype_{ARtype}_latent_dim_{latent_dim}_Atlas_cell_count_{Atlas_cell_count}.csv"
+        metrics_csv = (
+            f"zero_shot_classification_metrics_{method}_{dataset_name}_seed_{seed}_"
+            f"ARtype_{ARtype}_latent_dim_{latent_dim}_Atlas_cell_count_{Atlas_cell_count}_"
+            f"alpha_{alpha}_bins_{bins}_epoch_{epoch_num}_{balancing_method}.csv"
+        )
 
         out_dir = out_dir
 
