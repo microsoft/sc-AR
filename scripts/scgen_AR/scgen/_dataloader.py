@@ -1,22 +1,5 @@
-from collections import Counter
-from sklearn import preprocessing
-import matplotlib.pyplot as plt
-from scipy.stats import zscore
-import plotly.express as px
-from scripts.utils import set_seed
-from umap import UMAP
-import seaborn as sns
-import scipy.stats
-import pandas as pd
 import numpy as np
-import random
 import torch
-import math
-import os
-from pathlib import Path
-
-path = Path(__file__).parents[2]
-root = os.path.abspath(os.path.join(path, os.pardir))
 
 
 class Dataset(torch.utils.data.Dataset):
@@ -41,15 +24,18 @@ class Dataset(torch.utils.data.Dataset):
         self.groups = groups
 
 
-    def update_training_sample_probabilities(self, z, bins=10, smoothing_fac=0.001): 
+    def update_training_sample_probabilities(self, z, bins=100, smoothing_fac=0.0001):
         """Updates the sampling probabilities for cells within a batch based on the maximum of
         latent variables' probablities.
-        source: https://goodboychan.github.io/python/tensorflow/mit/2021/02/27/Debiasing.html
+        Adapted from MIT 6.S191 Lab 2 (DB-VAE), MIT License,
+        © MIT Introduction to Deep Learning, http://introtodeeplearning.com
+        (https://github.com/MITDeepLearning/introtodeeplearning/commit/9e6df30),
+        via https://goodboychan.github.io/python/tensorflow/mit/2021/02/27/Debiasing.html
         
         Args:
             z (torch.Tensor): Latent variables.
-            bins (int, optional): Number of bins to use for histogram. Defaults to 10.
-            smoothing_fac (float, optional): Smoothing factor for histogram. Defaults to 0.001."""
+            bins (int, optional): Number of bins to use for histogram. Defaults to 100.
+            smoothing_fac (float, optional): Smoothing factor for histogram. Defaults to 0.0001."""
 
         training_sample_p = np.zeros(z.shape[0])
         
@@ -89,38 +75,31 @@ class Dataset(torch.utils.data.Dataset):
         return
 
 
-    def resample(self, batch_size, args):
-        """Resample data for one step/batch.
-        
-        Args:
-            batch_size (int): Size of the resampling"""
-            
-        set_seed(args.seed)
+    def set_uniform_probabilities(self):
+        """Set uniform sampling probabilities (w = 1/N). Used by the
+        uniform-resampling control arm, which shares the AR code path but
+        draws cells without density-based weights."""
 
-        batch_dict = {}
-        idx = random.choices(
-            range(self.data.shape[0]),
-            weights=self.w,
-            k=batch_size)
-            
-        batch_dict['X'] = self.data[idx]
-
-        return batch_dict
-    
-    
-    def resample_all_batches(self):
-        """Resample all batches at once."""
-
-        idx = random.choices(
-            range(self.data.shape[0]),
-            weights=self.w,
-            k=self.data.shape[0])
-
-        assert len(idx) == self.data.shape[0]
-            
-        self.data = self.data[idx]
+        self.w = np.full(self.data.shape[0], 1.0 / self.data.shape[0])
 
         return
+
+
+    def resample_epoch_indices(self, rng):
+        """Draw the resampled training set for one epoch (Algorithm 1, step 16):
+        N indices sampled with replacement according to the current weights.
+
+        Args:
+            rng (np.random.Generator): generator seeded once per run
+
+        Returns:
+            np.ndarray: N resampled indices, to be split into minibatches"""
+
+        return rng.choice(
+            self.data.shape[0],
+            size=self.data.shape[0],
+            replace=True,
+            p=self.w)
 
 
     def __len__(self):

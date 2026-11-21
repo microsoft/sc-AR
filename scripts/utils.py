@@ -1,17 +1,11 @@
-import plotly.graph_objects as go
 import matplotlib.pyplot as plt
-import scipy.spatial as sp
-import seaborn.objects as so
-import matplotlib.patches as mpatches
-import seaborn as sns
 import numpy as np
 import scanpy as sc
 import pandas as pd
-import scperturb
 import argparse
+import hashlib
+import json
 import random
-from datetime import datetime
-import wandb
 import torch
 import os
 
@@ -47,17 +41,85 @@ def str2bool(v):
     return
     
     
+# --w_update values and the aggregation rule in scripts/ar_aggregation_variants.py
+W_UPDATE_METHODS = {'max_w': 'max', 'uniform': 'uniform', 'mean_w': 'mean',
+                    'geomean_w': 'geomean', 'knn_w': 'knn'}
+
+# scGen arms: Standard, Uniform, and AR with the max, mean, geomean and kNN
+# rules, all with weights from the posterior mean
+ARMS = ['Naive', 'Uniform', 'AR-mu', 'AR-mean-mu', 'AR-geomean-mu', 'AR-knn-mu']
+
+# k of the AR-kNN rule (default of calculate_resampling_weights_with_method)
+KNN_K = 30
+
+
+def set_arm(args, model_name):
+    """Set args.AR and args.w_update for a scGen arm name.
+
+    Args:
+        args (argparse): input arguments
+        model_name (str): one of ARMS: 'Naive' (standard), 'Uniform', or
+            'AR[-<rule>]-mu': AR with the max rule or another aggregation rule
+            (<rule> in mean, geomean, knn), weights from the posterior mean"""
+
+    if model_name not in ARMS:
+        raise ValueError('Unknown model name: '+model_name)
+    args.AR, args.w_update = True, 'max_w'
+    parts = model_name.split('-')[:-1]
+    if model_name == 'Naive':
+        args.AR = False
+    elif model_name == 'Uniform':
+        args.w_update = 'uniform'
+    elif len(parts) == 2:
+        args.w_update = parts[1]+'_w'
+    args.arm = model_name
+
+    return
+
+
+def arm_name(args):
+    """Arm name of the run given by args (inverse of set_arm).
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        str: 'Naive', 'Uniform' or 'AR[-<rule>]-mu'"""
+
+    if not args.AR:
+        return 'Naive'
+    if args.w_update == 'uniform':
+        return 'Uniform'
+    name = 'AR'
+    if args.w_update != 'max_w':
+        name += '-'+W_UPDATE_METHODS[args.w_update]
+    if uses_latent_mean(args):
+        name += '-mu'
+    return name
+
+
+def uses_latent_mean(args):
+    """True for a scGen AR arm whose weights come from the posterior mean (all
+    AR arms except Uniform). scVI arms keep their names ('Naive', 'AR').
+
+    Args:
+        args (argparse): input arguments"""
+
+    return (getattr(args, 'model_name', 'scgen') == 'scgen' and args.AR
+            and getattr(args, 'w_update', 'max_w') != 'uniform')
+
+
 def create_id(args):
     """Create id for the experiment based on the input arguments.
     
     Args:
         args (argparse): input arguments"""
     
-    test_data = ''
-    if args.ood:
-        test_data = '-'.join(args.test_data)
-
     if args.model_name == 'scgen':
+        test_data = ''
+        if args.ood:
+            test_data = '-'.join(args.test_data)
+
         args.id = args.data+ \
             '-test'+test_data + \
             '-AR'+str(args.AR)+ \
@@ -70,43 +132,32 @@ def create_id(args):
             '-ldim'+str(args.latent_dim)+ \
             '-epoch'+str(args.num_epoch)+ \
             '-seed'+str(args.seed)
-            
+
     if args.model_name == 'scvi':
-        args.id = 'bloodbase-'+str(args.atlas_count)+'atlas'
+        args.id = 'bloodbase-'+str(args.atlas_count)+'atlas'+ \
+            '-AR'+str(args.AR)[0]+ \
+            '-lr'+str(args.lr)+ \
+            '-wd'+str(args.weight_decay)+ \
+            '-bs'+str(args.batch_size)+ \
+            '-ldim'+str(args.latent_dim)+ \
+            '-bins'+str(args.bins)+ \
+            '-alpha'+str(args.alpha)+ \
+            '-epoch'+str(args.num_epoch)
 
-        if args.rebuttal:
+        if args.balanced_data:
             args.id = args.id + \
-                '-AR'+str(args.AR)[0]+ \
-                '-ood'+str(args.ood)[0]+ \
-                '-varcon'+str(args.variable_con)[0]+ \
-                '-per'+str(args.con_percent)+ \
-                '-lr'+str(args.lr)+ \
-                '-wd'+str(args.weight_decay)+ \
-                '-bs'+str(args.batch_size)+ \
-                '-ldim'+str(args.latent_dim)+ \
-                '-alpha'+str(args.alpha)+ \
-                '-epoch'+str(args.num_epoch)+'-scvi'
-        else:
-            args.id = args.id + \
-                '-AR'+str(args.AR)[0]+ \
-                '-ood'+str(args.ood)[0]+ \
-                '-varcon'+str(args.variable_con)[0]+ \
-                '-per'+str(args.con_percent)+ \
-                '-lr'+str(args.lr)+ \
-                '-wd'+str(args.weight_decay)+ \
-                '-bs'+str(args.batch_size)+ \
-                '-ldim'+str(args.latent_dim)+ \
-                '-epoch'+str(args.num_epoch)+'-scvi'
+                '-'+str(args.balancing_method)
 
-        if args.check_scvi:
-            args.id = args.id+'-check'
-        
-        if args.cell_count != None:
-            args.id = args.id+'-cell'+str(args.cell_count)
-            
-        if args.hvg_count != None:
-            args.id = args.id+'-hvg'+str(args.hvg_count)
-        args.id = args.id+'-s'+str(args.seed)
+        args.id = args.id+'-scvi'+ \
+            '-hvg'+str(args.hvg_count)+ \
+            '-s'+str(args.seed)
+
+    # AR arm suffixes (both models): aggregation rule other than max, and
+    # weights from the posterior mean
+    if args.AR and getattr(args, 'w_update', 'max_w') != 'max_w':
+        args.id = args.id+'-w'+W_UPDATE_METHODS[args.w_update]
+    if uses_latent_mean(args):
+        args.id = args.id+'-latmu'
 
     return
 
@@ -158,135 +209,209 @@ def create_optimizers(model, args):
     return optimizer
 
 
+
+
+def run_settings(args):
+    """Settings that define a trained model. They are hashed into the run
+    directory name and written to config.json. Only values the training uses
+    are included: bins and alpha only for the histogram-based AR rules, k only
+    for AR-kNN; scVI weight decay is the scvi-tools default (set in main.py).
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        dict: settings of the run"""
+
+    if args.model_name == 'scgen':
+        settings = {
+            'model_name': args.model_name, 'data': args.data,
+            'data_file': os.path.basename(args.h5ad_adata_file),
+            'train_data': sorted(args.train_data), 'test_data': sorted(args.test_data),
+            'arm': arm_name(args), 'latent_dim': args.latent_dim,
+            'num_epoch': args.num_epoch, 'optimizer': args.optimizer.lower(),
+            'batch_size': args.batch_size, 'lr': args.lr,
+            'weight_decay': args.weight_decay, 'seed': args.seed}
+        uses_histogram = args.AR and args.w_update in ('max_w', 'mean_w', 'geomean_w')
+        if args.AR and args.w_update == 'knn_w':
+            settings['knn_k'] = KNN_K
+
+    elif args.model_name == 'scvi':
+        settings = {
+            'model_name': args.model_name, 'data': args.data,
+            'atlas_count': args.atlas_count,
+            'balancing_method': args.balancing_method if args.balanced_data else None,
+            'arm': arm_name(args), 'lr': args.lr, 'weight_decay': args.weight_decay,
+            'batch_size': args.batch_size, 'latent_dim': args.latent_dim,
+            'num_epoch': args.num_epoch, 'hvg_count': args.hvg_count, 'seed': args.seed}
+        uses_histogram = args.AR
+
+    if uses_histogram:
+        settings['bins'] = args.bins
+        settings['alpha'] = args.alpha
+
+    return settings
+
+
+def run_hash(args):
+    """Short hash of run_settings(args).
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        str: first 8 hex characters of the SHA-1 of the run settings"""
+
+    key_str = json.dumps(run_settings(args), sort_keys=True, default=str)
+
+    return hashlib.sha1(key_str.encode()).hexdigest()[:8]
+
+
+def run_dir(args):
+    """Directory holding everything of one run: checkpoints, config.json,
+    loss curves and predictions.
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        str: <out_path>/<model_name>/<data>/<hash>/"""
+
+    return os.path.join(args.out_path, args.model_name, args.data, run_hash(args)) + '/'
+
+
+def scgen_ckpt_path(args, tag):
+    """Path of a scGen checkpoint (a directory holding model.pt).
+
+    Args:
+        args (argparse): input arguments
+        tag (str): 'last', 'best' or 'epoch<N>'
+
+    Returns:
+        str: checkpoint path"""
+
+    return run_dir(args)+tag+'/'
+
+
+def scgen_pred_path(args):
+    """Path of the saved scGen predictions (AnnData).
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        str: prediction file path"""
+
+    suffix = '' if args.in_dist_group == '' else '-'+args.in_dist_group
+    return run_dir(args)+'pred-adata'+suffix+'.h5ad'
+
+
+def scgen_loss_path(args, split):
+    """Path of the per-epoch loss curve of a scGen run.
+
+    Args:
+        args (argparse): input arguments
+        split (str): 'train' or 'valid'
+
+    Returns:
+        str: csv path"""
+
+    return run_dir(args)+split+'_loss.csv'
+
+
+def scgen_result_dir(args):
+    """Directory for scGen test-metric csv files.
+
+    Args:
+        args (argparse): input arguments
+
+    Returns:
+        str: directory path"""
+
+    return os.path.join(args.root, 'result', 'test', args.data) + '/'
+
+
+def write_run_config(args):
+    """Write config.json with the run settings into the run directory.
+
+    Args:
+        args (argparse): input arguments"""
+
+    with open(run_dir(args)+'config.json', 'w') as f:
+        json.dump(run_settings(args), f, indent=2)
+
+    return
+
+
+def update_run_config(args, **fields):
+    """Add fields (e.g. best_epoch, training time) to config.json of a run.
+
+    Args:
+        args (argparse): input arguments
+        **fields: entries to add or overwrite"""
+
+    path = run_dir(args)+'config.json'
+    with open(path) as f:
+        config = json.load(f)
+    config.update(fields)
+    with open(path, 'w') as f:
+        json.dump(config, f, indent=2)
+
+    return
+
+
+def write_runs_index(out_path, model_name, data):
+    """Write runs.csv (one row per run: hash + config.json) for all runs in
+    <out_path>/<model_name>/<data>/.
+
+    Args:
+        out_path (str): base directory of the saved models
+        model_name (str): 'scgen' or 'scvi'
+        data (str): data name"""
+
+    base = os.path.join(out_path, model_name, data)
+    rows = []
+    for h in sorted(os.listdir(base)):
+        path = os.path.join(base, h, 'config.json')
+        if os.path.isfile(path):
+            with open(path) as f:
+                config = json.load(f)
+            rows.append({'hash': h, **{k: ':'.join(map(str, v)) if isinstance(v, list) else v
+                                       for k, v in config.items()}})
+    pd.DataFrame(rows).to_csv(os.path.join(base, 'runs.csv'), index=False)
+
+    return
+
+
 def create_directory(args):
     """Create the directory to store the results.
     
     Args:
         args (argparse.Namespace): Arguments passed to the script."""
-    
-    if args.train:
-        if not os.path.exists(args.root+'/result/train/'+str(args.data)+'/'):
-            os.makedirs(args.root+'/result/train/'+str(args.data)+'/')
 
-        if not os.path.exists(args.root+"/saved_models/"+args.data +
-                              "/seed"+str(args.seed)+'/'):
-            os.makedirs(args.root+"/saved_models/"+args.data +
-                        "/seed"+str(args.seed)+'/')
-            
-        if not os.path.exists(args.root+"/saved_models/"+args.data +
-                              "/seed"+str(args.seed)+'/config/'):
-            os.makedirs(args.root+"/saved_models/"+args.data +
-                        "/seed"+str(args.seed)+'/config/')
+    if args.model_name == 'scgen':
+        if args.train:
+            if os.path.exists(scgen_ckpt_path(args, 'best')):
+                raise FileExistsError(
+                    'A trained model already exists in '+run_dir(args)+
+                    '. Delete that directory to retrain this run.')
+            os.makedirs(run_dir(args), exist_ok=True)
+        if args.test:
+            os.makedirs(scgen_result_dir(args), exist_ok=True)
+        return
+
+    if args.train:
+        if os.path.exists(os.path.join(run_dir(args), 'best')):
+            raise FileExistsError(
+                'A trained model already exists in '+run_dir(args)+
+                '. Delete that directory to retrain this run.')
+        os.makedirs(run_dir(args), exist_ok=True)
 
     if args.test:
         if not os.path.isdir(args.root+'/result/test/'+args.data):
             os.makedirs(args.root+'/result/test/'+args.data)
 
     return
-
-
-def relatedness_score(adata, args, pca_performed = True, metric='cosine'):
-    """Computes the relatedeness between celltypes using cosine/E-distance distance in PCA space
-    
-    Args:
-        adata (AnnData): AnnData object containing relevant count information with celltype
-            and batch observations.
-        pca_performed (bool): True or False value indicating whether PCA decomposition steps
-            have been performed already for AnnData object. Default is True.
-    """
-    # Perform PCA if not already performed
-    if pca_performed is False:
-        # sc.pp.normalize_total(adata, target_sum=1e4)
-        # sc.pp.log1p(adata)
-        # sc.pp.highly_variable_genes(adata, flavor="seurat", n_top_genes=2500)
-        sc.pp.pca(adata, n_comps=args.latent_dim)
-        
-    print("PCA performed")
-        
-    # Get the batch and celltype information from AnnData object
-    condition_vals = np.unique(adata.obs["condition"].__array__())
-    if len(condition_vals) > 1:
-        raise ValueError("More than one batch found in AnnData object")
-    condition = condition_vals[0]
-    celltypes = np.unique(adata.obs[args.adata_label_cell].__array__())
-    
-    # Utilize the distance between the average PCA embedding for celltype i and 
-    # average PCA embedding for celltype j
-    pca_top = adata.obsm["X_pca"]#[:, 0:20]
-    top_pc_weights = adata.uns["pca"]["variance_ratio"]#[:, 0:20]
-    celltype_is = []
-    celltype_js = []
-    pca_dists = []
-    for celltype_i in celltypes:
-        for celltype_j in celltypes:
-            celltype_is.append(celltype_i)
-            celltype_js.append(celltype_j)
-            pca_celltype_i = pca_top[
-                adata.obs[args.adata_label_cell] == celltype_i
-            ]
-            pca_celltype_j = pca_top[
-                adata.obs[args.adata_label_cell] == celltype_j
-            ]
-            pca_celltype_i_avg = np.sum(pca_celltype_i, axis = 0)/len(pca_celltype_i)
-            pca_celltype_j_avg = np.sum(pca_celltype_j, axis = 0)/len(pca_celltype_j)
-            if metric == 'cosine':
-                pca_dist = sp.distance.cosine(
-                    pca_celltype_i_avg,
-                    pca_celltype_j_avg,
-                    w = top_pc_weights
-                )
-                pca_dists.append(pca_dist)
-            elif metric == 'e-distance':
-                # select subset of adata with adata.obs[args.adata_cell_label] == celltype_i or celltype_j
-                pca_celltype_i_j = pca_top[
-                    (adata.obs[args.adata_label_cell] == celltype_i) | 
-                    (adata.obs[args.adata_label_cell] == celltype_j)]
-                latent_adata = sc.AnnData(
-                    X=pca_celltype_i_j,
-                    obs=adata[
-                        (adata.obs[args.adata_label_cell] == celltype_i) |
-                        (adata.obs[args.adata_label_cell] == celltype_j)].obs.copy()
-                    )
-                pca_dist = scperturb.edist(latent_adata, 
-                                           obs_key=args.adata_label_cell)
-                pca_dists.append(pca_dist[celltype_i][celltype_j])
-            
-            # pca_dists.append(pca_dist)
-            
-    # Gather the cosine distance results in a dataframe and return  
-    if metric == 'cosine':
-        dist_results_df = pd.DataFrame({
-            "Cell Group 1": celltype_is,
-            "Cell Group 2": celltype_js,
-            "PCA cosine dist": pca_dists,
-            "Condition": condition
-        })
-    elif metric == 'e-distance':
-        dist_results_df = pd.DataFrame({
-            "Cell Group 1": celltype_is,
-            "Cell Group 2": celltype_js,
-            "PCA e-distance": pca_dists,
-            "Condition": condition
-        })
-    
-    dist_results_df = dist_results_df.pivot(
-        index = "Cell Group 1",
-        columns = "Cell Group 2",
-        values = "PCA "+metric+ (" dist" if metric == 'cosine' else '')
-        )
-    print(dist_results_df)
-    # add labels to heatmap
-    # path = os.getcwd()
-    # root = os.path.abspath(os.path.join(path, os.pardir))
-    address = args.root+'/figures/qq/'+args.data+'/'
-    print("Saving heatmap to: ", address+metric+'_heatmap_'+args.data+'_'+condition+'.png')
-    plt.clf()
-    sns.heatmap(dist_results_df, cmap = "Blues", annot = True, fmt = ".2f")
-    # add title
-    plt.title("PCA "+metric+" distance between cell groups in "+args.data+" "+condition)
-    plt.savefig(address+metric+'_heatmap_'+args.data+'_'+condition+'.png', dpi = 300,
-                bbox_inches = "tight")
-    return dist_results_df
 
 
 def plot_sample_count(adata, args, path):
@@ -400,15 +525,11 @@ def quality_control_adata(adata, args):
     if args.data != 'lps-hpoly':
         adata.X = adata.X.toarray()
 
-    path = os.getcwd()
-    root = os.path.abspath(os.path.join(path, os.pardir))
-
     address = 'figures/qq/'+args.data+'/'
     if not os.path.isdir(address):
         os.makedirs(address)
         
     if args.data == 'species':
-        # capitilize the first letter of the cell type
         adata.obs[args.adata_label_cell] = adata.obs[args.adata_label_cell].str.capitalize()
 
     if args.model_name == 'scvi':
@@ -417,17 +538,6 @@ def quality_control_adata(adata, args):
     else:
         plot_sample_count(adata, args, 'figures/qq/'+args.data+'/')
 
-    # Obtain PCA of adata.X in args.latent_dim dimension and plot Umap of PCs
-    # sc.pp.pca(adata, n_comps=args.latent_dim)
-    # latent_adata = sc.AnnData(X=adata.obsm['X_pca'],
-    #                           obs=adata.obs.copy())
-    # unper_adata = adata[adata.obs['condition'] == args.adata_label_unper]
-    # per_adata = adata[adata.obs['condition'] == args.adata_label_per]
-    if args.data == 'species':
-        # capitilize the first letter of the cell type
-        adata.obs[args.adata_label_cell] = adata.obs[args.adata_label_cell].str.capitalize()
-
-    # replace args.adata_label_unper in condition with 'Control' and args.adata_label_per with 'Perturbed'
     adata.obs['condition'] = adata.obs['condition'].replace(args.adata_label_unper, 'Control')
     adata.obs['condition'] = adata.obs['condition'].replace(args.adata_label_per, 'Perturbed')
 
@@ -456,111 +566,4 @@ def quality_control_adata(adata, args):
         title='',
         legend_fontsize=16)
     
-    return
-    # modify font size of labels and title
-    
-    # plt.rc('axes', titlesize=16)
-    # plt.rc('axes', labelsize=18)
-    # plt.rc('xtick', labelsize=18)
-    # plt.rc('ytick', labelsize=18)
-    # plt.rc('legend', fontsize=18)
-    # plt.rc('figure', titlesize=18)
-    
-
-    # Calculate similarity matric for each cell type and condition
-    # and plot heatmap
-    # condition_values = np.unique(adata.obs["condition"].__array__())
-    # for condition in condition_values:
-    #     adata_copy = adata[adata.obs['condition'] == condition]
-    #     print(adata_copy)
-    #     relatedness_score(adata_copy, args, pca_performed = True, metric='cosine')
-    #     relatedness_score(adata_copy, args, pca_performed = True, metric='e-distance')
-
-    for celltype in np.unique(adata.obs[args.adata_label_cell].__array__()):
-        cell_adata = adata[adata.obs[args.adata_label_cell] == celltype]       
-        dist = scperturb.edist(cell_adata,
-                               obs_key='condition')
-        print(celltype+" e-distance: "+
-              str(dist[args.adata_label_per][args.adata_label_unper]))
-
-        per = cell_adata[cell_adata.obs['condition'] == args.adata_label_per].X
-        unper = cell_adata[cell_adata.obs['condition'] == args.adata_label_unper].X
-        per_avg = np.sum(per, axis = 0)/len(per)
-        unper_avg = np.sum(unper, axis = 0)/len(unper)
-        print(per_avg.shape)
-        print(unper_avg.shape)
-        print()
-
-        pca_dist = sp.distance.cosine(
-            per_avg, unper_avg)
-        print(celltype+" cosine distance: "+str(pca_dist))
-
-    return
-
-def create_id_old(args, percent):
-    """Create id for the experiment based on the input arguments.
-    
-    Args:
-        args (argparse): input arguments"""
-    
-    if args.ood:
-        id = args.data+'-test-'+'-'.join(args.test_data) + \
-            '-AR'+str(args.AR)+'-varconTrue-per'+str(percent)+'-vargroupNone-per1.0-seed'+str(args.seed)
-
-    return id
-
-
-def updateـold_model_name(args):
-    """Update the name of the model.
-    
-    Args:
-        args (argparse.ArgumentParser): It is a container for argument specifications."""
-        
-    path = os.getcwd()
-    root = os.path.abspath(os.path.join(path, os.pardir))
-    
-    path = args.root+"/saved_models/"+args.data +\
-        "/seed"+str(args.seed)+'/'
-
-    if not os.path.exists(path):
-        os.makedirs(path)
-        
-    if not os.path.exists(path+'/config/'):
-        os.makedirs(path+'/config/')
-    
-    for percent in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]:
-        
-        args.variable_con = True
-        args.con_percent = percent
-        
-        id = create_id_old(args, percent)
-        create_id(args)
- 
-        wandb_id = "MSR-"+"{:%m%d}".format(datetime.now())+'-'+args.id
-        wandb.init(project=wandb_id,
-                   config=args,
-                   dir=args.root+'/',)
-        config_dict = wandb.config._items
-
-        old_model_path = args.root+"/saved_models_old/"+args.data +\
-            "/seed"+str(args.seed)+'/'+id+"_best.pt"
-            
-        updated_model_path = args.root+"/saved_models/"+args.data +\
-            "/seed"+str(args.seed)+'/'+args.id+"-best.pt"
-            
-        print("cp -r "+old_model_path+" "+updated_model_path)
-        # print args
-        for key, val in vars(args).items():
-            print("{:16} {}".format(key, val))
-            
-        # copy the model to the new directory
-        os.system("cp -r "+old_model_path+" "+updated_model_path)
-        
-        # Save the configuration to a local file
-        with open(args.root+"/saved_models/"+args.data +
-                  "/seed"+str(args.seed)+'/config/'+
-                  args.id+"_wandb_config.yaml", "w") as f:
-            for key, val in vars(args).items():
-                f.write(f"{key}: {val}\n")
-
     return

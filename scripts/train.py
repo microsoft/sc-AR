@@ -1,8 +1,6 @@
 from scripts.scgen_AR.scgen._scgen import SCGEN
 from scripts.scvi_train import scAR
-from scripts.utils import set_seed
-import torch
-import scvi
+from scripts.utils import set_seed, run_dir, update_run_config
 
 
 def train(args, adata, valid_adata=None):
@@ -26,6 +24,10 @@ def train(args, adata, valid_adata=None):
         train_adata = adata[~(
             (adata.obs[args.adata_label_cell].isin(args.test_data)) &
             (adata.obs.condition == args.adata_label_per))]
+        # designed data: register the model with the designed training cells,
+        # the same cells as in predict and eval
+        if getattr(args, 'designed_data', False):
+            train_adata = adata[adata.obs['split'] == 'train']
         train_adata = train_adata.copy()
 
         SCGEN.setup_anndata(train_adata,
@@ -41,27 +43,22 @@ def train(args, adata, valid_adata=None):
             
     elif args.model_name == 'scvi':
 
-        root = args.root
-        
         scAR_obj = scAR(
             train_adata=adata,
             valid_adata=valid_adata,
-            id=args.id,
             seed=args.seed,
             model_name=args.model_name,
-            root=root,
             AR=args.AR,
-            data=args.data,
             num_epoch=args.num_epoch,
             batch_size=args.batch_size,
             bins=args.bins,
             smoothing_fac=args.alpha,
             checkpoint=args.checkpoint,
-            debug=args.debug,
             lr=args.lr,
             n_latent=args.latent_dim,
-            out_path= args.out_path,
+            run_dir=run_dir(args),
         )
         scAR_obj.train()
+        update_run_config(args, best_epoch=scAR_obj.best_epoch)
 
     return

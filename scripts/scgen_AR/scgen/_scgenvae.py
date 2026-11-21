@@ -102,7 +102,8 @@ class SCGENVAE(BaseModuleClass):
         """
         qz_m, qz_v, z = self.z_encoder(x)
 
-        outputs = dict(z=z, qz_m=qz_m, qz_v=qz_v)
+        # qzm/qzv: key names read by get_latent_representation in scvi-tools >= 1.1
+        outputs = dict(z=z, qz_m=qz_m, qz_v=qz_v, qzm=qz_m, qzv=qz_v)
         return outputs
 
     @auto_move_data

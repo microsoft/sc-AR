@@ -1,5 +1,8 @@
 from typing import Optional, Sequence
-from scripts.utils import create_optimizers
+from scripts.utils import create_optimizers, scgen_ckpt_path, scgen_loss_path, \
+    update_run_config, run_dir, W_UPDATE_METHODS, KNN_K
+from scripts.ar_aggregation_variants import calculate_resampling_weights_with_method, \
+    normalized_ess
 from ._dataloader import Dataset
 import torch.utils.data as data
 import numpy as np
@@ -7,7 +10,6 @@ import pandas as pd
 import scanpy as sc
 import torch
 from adjustText import adjust_text
-from datetime import datetime
 from anndata import AnnData
 from matplotlib import pyplot
 from scipy import stats
@@ -18,35 +20,9 @@ from scvi.model.base import BaseModelClass, UnsupervisedTrainingMixin, VAEMixin
 from scvi.utils import setup_anndata_dsp
 import random
 import wandb
-import time
-import os
 
 from ._scgenvae import SCGENVAE
 from ._utils import balancer, extractor
-
-font = {"family": "Arial", "size": 14}
-
-path = os.getcwd()
-root = os.path.abspath(os.path.join(path, os.pardir))+'/'
-
-
-class EarlyStopper:
-    def __init__(self, patience=1, min_delta=0):
-        self.patience = patience
-        self.min_delta = min_delta
-        self.counter = 0
-        self.min_validation_loss = float('inf')
-
-    def early_stop(self, validation_loss):
-        if validation_loss < self.min_validation_loss:
-            self.min_validation_loss = validation_loss
-            self.counter = 0
-        elif validation_loss > (self.min_validation_loss + self.min_delta):
-            self.counter += 1
-            if self.counter >= self.patience:
-                return True
-        return False
-
 
 class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
     """
@@ -163,14 +139,27 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         assert train_adata.shape[0] + valid_adata.shape[0] == \
             train_valid_adata.shape[0]
 
+        # designed data (scripts/make_designed_data.py): fixed train/valid cells
+        if getattr(args, 'designed_data', False):
+            if 'split' not in adata.obs:
+                raise ValueError('--designed_data: no obs["split"] in the training data')
+            if args.in_dist_group != '':
+                raise ValueError('--designed_data: --in_dist_group is for predict/eval only')
+            train_adata = adata[adata.obs['split'] == 'train']
+            valid_adata = adata[adata.obs['split'] == 'valid']
+
         dataset = Dataset(
             adata=train_adata,
             groups=train_adata.obs[args.adata_label_cell])
 
+        # The standard arm shuffles every epoch. The generator is seeded once
+        # per run, so the shuffling order is reproducible but differs between
+        # epochs.
         loader_train = data.DataLoader(
             dataset,
             batch_size=args.batch_size,
-            shuffle=False,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(args.seed),
             # num_workers=int(args.workers),
             # drop_last=True,
             pin_memory=True)
@@ -205,6 +194,27 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             
         return train_adata, valid_adata, dataset, loader_train, optimizer
 
+    def _save_training_summary(self, args, train_loss_list, valid_loss_list, ess_list=None):
+        """Save the per-epoch loss curves and the best epoch of a finished run.
+
+        Args:
+            args (argparse): input arguments
+            train_loss_list (list): training loss per epoch
+            valid_loss_list (list): validation loss per epoch
+            ess_list (list, optional): normalized ESS of the AR weights per epoch"""
+
+        np.savetxt(scgen_loss_path(args, 'train'),
+                   np.array(train_loss_list, dtype=float), delimiter=',')
+        np.savetxt(scgen_loss_path(args, 'valid'),
+                   np.array(valid_loss_list, dtype=float), delimiter=',')
+        if ess_list:
+            np.savetxt(run_dir(args)+'weights_ess.csv',
+                       np.array(ess_list, dtype=float), delimiter=',')
+
+        update_run_config(args, best_epoch=self.best_epoch)
+
+        return
+
     def mytrain_AR(
         self,
         args,
@@ -219,13 +229,6 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         Returns:
             SCGEN: SCGEN object containing the trained model"""
         
-        # address = root+"saved_models/"+args.data + \
-        #     "/seed"+str(args.seed) + \
-        #     '/'+args.id+"-epoch1500.pt"
-        # if os.path.exists(address):
-        #     print('Model already trained!')
-        #     return
-
         if args.gpu:
             self.module = self.module.cuda()
         self.set_seed(args.seed)
@@ -237,46 +240,47 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         train_loss_list = []
         valid_loss_list = []
         z = []
+        # one generator per run for drawing the per-epoch resampled training set
+        rng = np.random.default_rng(args.seed)
+        ess_list = []
 
         for epoch in range(args.num_epoch):
             # project all samples into the latent space
             # and update sample weights
             with torch.no_grad():
-                train_adata_X = torch.tensor(train_adata.X.toarray())
-                if args.gpu:
-                    train_adata_X = train_adata_X.cuda()
-                inference_out = self.module.inference(
-                    train_adata_X)
-                z = inference_out['z'].cpu()
-                dataset.update_training_sample_probabilities(
-                    z, args.bins, args.alpha)
-                
-                if args.debug:
-                    # plot histogram of w
-                    pyplot.figure()
-                    fig = pyplot.hist(2**dataset.w, bins=100)
-                    pyplot.savefig(root+'debug/'+args.id+'/w_hist_epoch'+str(epoch)+'.png')
-                
+                if args.w_update == 'uniform':
+                    dataset.set_uniform_probabilities()
+                else:
+                    train_adata_X = torch.tensor(train_adata.X.toarray())
+                    if args.gpu:
+                        train_adata_X = train_adata_X.cuda()
+                    inference_out = self.module.inference(
+                        train_adata_X)
+                    # weights from the posterior mean
+                    z = inference_out['qz_m']
+                    if args.w_update == 'max_w':
+                        dataset.update_training_sample_probabilities(
+                            z.cpu(), args.bins, args.alpha)
+                    else:
+                        # other aggregation rules (knn runs on z's device)
+                        dataset.w = calculate_resampling_weights_with_method(
+                            z, method=W_UPDATE_METHODS[args.w_update],
+                            bins=args.bins, smoothing_fac=args.alpha,
+                            knn_k=KNN_K, device=z.device)
+                ess_list.append(normalized_ess(dataset.w))
 
             epoch_loss = 0
             self.module.train()
-            seen_sample = 0
             steps = 0
 
-            while seen_sample < len(dataset):
+            # Algorithm 1, step 16: draw one resampled training set of
+            # size N per epoch, then iterate over it in minibatches.
+            epoch_idx = dataset.resample_epoch_indices(rng)
+            batches = (
+                {'X': dataset.data[epoch_idx[k:k + args.batch_size]]}
+                for k in range(0, len(epoch_idx), args.batch_size))
 
-                if seen_sample + args.batch_size <= len(dataset):
-                    batch_data = dataset.resample(args.batch_size, args)
-                    seen_sample += args.batch_size
-
-                elif seen_sample + args.batch_size > len(dataset):
-                    remaining_sample = len(dataset) - seen_sample
-                    batch_data = dataset.resample(remaining_sample, args)
-                    seen_sample += remaining_sample
-
-                else:
-                    print(seen_sample, len(dataset))
-                    raise ValueError('Invalid value for seen_sample')
+            for batch_data in batches:
 
                 steps += 1
                 if args.gpu:
@@ -299,8 +303,6 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
 
                 optimizer.step()
                 epoch_loss += loss.loss
-                if seen_sample == len(dataset):
-                    break
 
             epoch_loss /= steps
             train_loss_list.append(float(epoch_loss))
@@ -309,9 +311,7 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             self.module.eval()
             with torch.no_grad():
 
-                self.save(root+"saved_models/"+args.data +
-                          "/seed"+str(args.seed) +
-                          '/'+args.id+".pt",
+                self.save(scgen_ckpt_path(args, 'last'),
                           overwrite=True,
                           attributes={'epoch':epoch})
 
@@ -326,33 +326,16 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                 if current_valid_loss < best_val_loss:
 
                     self.best_epoch = epoch
-                    self.save(root+"saved_models/"+args.data +
-                              "/seed"+str(args.seed) +
-                              '/'+args.id+"-best.pt",
+                    self.save(scgen_ckpt_path(args, 'best'),
                               overwrite=True,)
                     best_val_loss = current_valid_loss
 
             if epoch % args.checkpoint == 0:
-                self.save(root+"saved_models/"+args.data +
-                          "/seed"+str(args.seed) +
-                          '/'+args.id+"-epoch"+str(epoch)+".pt",
+                self.save(scgen_ckpt_path(args, 'epoch'+str(epoch)),
                           overwrite=True)
 
         self.is_trained = True
-        file = root+'result/train/'+args.data+'/' + \
-            "{:%Y%m%d}".format(datetime.now())+'_'+args.id + \
-            '_train_loss.csv'
-        np.savetxt(file, np.array(train_loss_list, dtype=float), delimiter=',')
-
-        file = root+'result/train/'+args.data+'/' + \
-            "{:%Y%m%d}".format(datetime.now())+'_'+args.id + \
-            '_valid_loss.csv'
-        np.savetxt(file, np.array(valid_loss_list, dtype=float), delimiter=',')
-
-        with open(root+"saved_models/"+args.data +
-                  "/seed"+str(args.seed)+'/config/'+
-                  args.id+"_wandb_config.yaml", "a") as f:
-            f.write("best_epoch: "+str(self.best_epoch)+"\n")
+        self._save_training_summary(args, train_loss_list, valid_loss_list, ess_list)
 
         print('--- Training Completed ---')
 
@@ -371,13 +354,6 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             
         Returns:
             SCGEN: SCGEN object containing the trained model"""
-
-        # address = root+"saved_models/"+args.data + \
-        #     "/seed"+str(args.seed) + \
-        #     '/'+args.id+"-epoch1500.pt"
-        # if os.path.exists(address):
-        #     print('Model already trained!')
-        #     return
 
         if args.gpu:
             self.module = self.module.cuda()
@@ -426,10 +402,8 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             self.module.eval()
             with torch.no_grad():
                 
-                self.save(root+"saved_models/"+args.data +
-                              "/seed"+str(args.seed) +
-                              '/'+args.id+".pt",
-                              overwrite=True)
+                self.save(scgen_ckpt_path(args, 'last'),
+                          overwrite=True)
 
                 current_valid_loss = self.monitor(
                     torch.tensor(valid_adata.X.toarray()),
@@ -440,34 +414,17 @@ class SCGEN(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                            'Valid Loss (Naive)': current_valid_loss})
 
                 if current_valid_loss < best_val_loss:
-                    self.save(root+"saved_models/"+args.data +
-                              "/seed"+str(args.seed) +
-                              '/'+args.id+"-best.pt",
+                    self.save(scgen_ckpt_path(args, 'best'),
                               overwrite=True)
                     self.best_epoch = epoch
                     best_val_loss = current_valid_loss
 
             if epoch % args.checkpoint == 0:
-                self.save(root+"saved_models/"+args.data +
-                          "/seed"+str(args.seed) +
-                          '/'+args.id+"-epoch"+str(epoch)+".pt",
+                self.save(scgen_ckpt_path(args, 'epoch'+str(epoch)),
                           overwrite=True)
 
         self.is_trained = True
-        file = root+'result/train/'+args.data+'/' + \
-            "{:%Y%m%d}".format(datetime.now())+'_'+args.id + \
-            '_train_loss.csv'
-        np.savetxt(file, np.array(train_loss_list, dtype=float), delimiter=',')
-
-        file = root+'result/train/'+args.data+'/' + \
-            "{:%Y%m%d}".format(datetime.now())+'_' + \
-            args.id+'_valid_loss.csv'
-        np.savetxt(file, np.array(valid_loss_list, dtype=float), delimiter=',')
-
-        with open(root+"saved_models/"+args.data +
-                  "/seed"+str(args.seed)+'/config/'+
-                  args.id+"_wandb_config.yaml", "a") as f:
-            f.write("best_epoch: "+str(self.best_epoch)+"\n")
+        self._save_training_summary(args, train_loss_list, valid_loss_list)
 
         print('--- Training Completed ---')
 

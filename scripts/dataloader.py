@@ -1,10 +1,8 @@
-from numpy.random import RandomState
 from scripts.utils import set_seed
 import anndata as ad
 import scanpy as sc
 import pandas as pd
 import numpy as np
-import random
 import os
 
 
@@ -18,7 +16,8 @@ def load_pbmc(args):
     Returns:
         adata (AnnData): AnnData object containing the data"""
 
-    adata = sc.read_h5ad(args.root+"/data/pbmc.h5ad")
+    adata = sc.read_h5ad(args.h5ad_adata_file if getattr(args, 'designed_data', False)
+                         else args.root+"/data/pbmc.h5ad")
     args.adata_label_cell = 'cell_type'
     args.adata_label_per = 'stimulated'
     args.adata_label_unper = 'control'
@@ -36,7 +35,8 @@ def load_species(args):
     Returns:
         adata (AnnData): AnnData object containing the data"""
 
-    adata = sc.read_h5ad(args.root+"/data/species.h5ad")
+    adata = sc.read_h5ad(args.h5ad_adata_file if getattr(args, 'designed_data', False)
+                         else args.root+"/data/species.h5ad")
     args.adata_label_cell = 'species'
     args.adata_label_per = 'LPS6'
     args.adata_label_unper = 'unst'
@@ -53,78 +53,13 @@ def load_hpoly(args):
     Returns:
         adata (AnnData): AnnData object containing the data"""
 
-    adata = sc.read_h5ad(args.root+"/data/hpoly.h5ad")
+    adata = sc.read_h5ad(args.h5ad_adata_file if getattr(args, 'designed_data', False)
+                         else args.root+"/data/hpoly.h5ad")
     args.adata_label_cell = 'cell_label'
     args.adata_label_per = 'Hpoly.Day10'
     args.adata_label_unper = 'Control'
 
     return adata
-
-
-def split_randomely(args, adata):
-    """Randomely split the data into training and testing sets.
-    
-    Args:
-        args (argparse): arguments
-        adata (AnnData): AnnData object containing the data
-        
-    Returns:
-        new_adata (AnnData): AnnData object containing the data
-        after spliting into training and testing sets"""
-    
-    adata.obs['original_group'] = adata.obs[args.adata_label_cell]
-
-    set_seed(args.seed)
-    test_index = random.sample(range(adata.shape[0]), int(adata.shape[0]/5))
-    train_index = [x for x in range(adata.shape[0]) if x not in test_index]
-    
-    train_adata = adata[train_index]
-    test_adata = adata[test_index]
-    assert train_adata.shape[0] + test_adata.shape[0] == adata.shape[0]
-
-    train_adata.obs[args.adata_label_cell] = \
-        list(map(str.__add__,
-                 train_adata.obs[args.adata_label_cell],
-                 ['-train']*train_adata.shape[0]))
-    test_adata.obs[args.adata_label_cell] = ['test-data']*test_adata.shape[0]
-    new_adata = train_adata.concatenate(test_adata)
-    
-    args.train_data = list(set(train_adata.obs[args.adata_label_cell]))
-    args.test_data = list(set(test_adata.obs[args.adata_label_cell]))
-
-    print(new_adata.obs.groupby(['condition', args.adata_label_cell]).size())
-    assert train_adata.shape[0] + test_adata.shape[0] == adata.shape[0]
-    
-    return new_adata
-
-
-def adjust_training_proportions(args, adata):
-    """Adjust the training proportions of the control samples from OOD test group.
-    
-    Args:
-        args (argparse): arguments
-        adata (AnnData): AnnData object containing the data"""
-
-    new_adata = adata
-    set_seed(args.seed)
-    prng = RandomState(args.seed)
-
-    if args.variable_con and args.con_percent != 1.0:
-
-        test_unper_adata = adata[
-            (adata.obs[args.adata_label_cell].isin(args.test_data)) &
-            (adata.obs['condition'] == args.adata_label_unper)]
-        train_adata = adata[~(
-            (adata.obs[args.adata_label_cell].isin(args.test_data)) &
-            (adata.obs['condition'] == args.adata_label_unper))]
-        
-        index = prng.randint(0, test_unper_adata.shape[0]-1,
-                             size=int(args.con_percent*test_unper_adata.shape[0]))
-
-        new_test_unper_adata = test_unper_adata[index]
-        new_adata = train_adata.concatenate(new_test_unper_adata)
-
-    return new_adata
 
 
 def read_and_preprocess_data_for_scvi_sctab(args):
@@ -218,7 +153,7 @@ def read_and_preprocess_data_for_scvi_sctab(args):
     assert all(train_adata.var_names == valid_adata.var_names)
 
     test_adata = None
-    if (args.predict or args.test) and (not args.plot_umap_annotated_with_w):
+    if (args.predict or args.test) and (not args.plot_umap_annotated_with_w) and (not args.store_resampling_weights) and (not args.store_weight_diagnostics):
 
         gene_list_saved = pd.read_csv(
             path_to_train_adata_gene_file, header=None)[0].tolist()
@@ -384,16 +319,41 @@ def load_and_preprocess_data(args):
     Args:
         args (argparse): arguments"""
 
-    if args.data == 'pbmc':
-        adata = load_pbmc(args)
-    
-    elif args.data == 'species':
-        adata = load_species(args)
-    
-    elif args.data == 'lps-hpoly':
-        adata = load_hpoly(args)
-        
-    elif args.data == 'sctab':
+    if args.data in ['pbmc', 'species', 'lps-hpoly']:
+        loaders = {'pbmc': load_pbmc,
+                   'species': load_species,
+                   'lps-hpoly': load_hpoly}
+        adata = loaders[args.data](args)
+
+        # designed data (scripts/make_designed_data.py): cells have fixed roles in
+        # obs['split']; stop on any mismatch between the run and the data file
+        if args.h5ad_adata_file and not args.designed_data:
+            raise ValueError('--h5ad_adata_file is only read for designed data: add --designed_data True')
+        if args.designed_data:
+            if not args.h5ad_adata_file:
+                raise ValueError('--designed_data needs --h5ad_adata_file')
+            if 'split' not in adata.obs or 'design' not in adata.uns:
+                raise ValueError(f'{args.h5ad_adata_file} is not a designed data file')
+            design = adata.uns['design']
+            expected = {
+                'ood': (args.ood, True),
+                'variable_con': (args.variable_con, False),
+                'in_dist_group': (args.in_dist_group in ['', *design['rare']], True),
+                'group column': (args.adata_label_cell, design['group_key']),
+                'test_data': (sorted(args.test_data), [design['held_out']]),
+                'train_data': (sorted(args.train_data), sorted([design['abundant'], *design['rare']])),
+                'con_percent': (args.con_percent, float(design['percent'])),
+                'seed': (args.seed, int(design['seed'])),
+            }
+            wrong = {k: v for k, v in expected.items() if v[0] != v[1]}
+            if wrong:
+                raise ValueError(f'run arguments do not match {args.h5ad_adata_file}: '
+                                 + ', '.join(f'{k} is {a}, expected {b}' for k, (a, b) in wrong.items()))
+            held_out = adata.obs[args.adata_label_cell] == design['held_out']
+            if not (adata.obs.loc[held_out, 'split'] == 'test').all():
+                raise ValueError('held-out cells outside the test split')
+
+    elif (args.data == 'sctab') and (args.train_adata_path is None) and (args.valid_adata_path is None):
         assert args.model_name == 'scvi', "Model name should be scvi for sctab data"
         train_adata, valid_adata, test_adata = read_and_preprocess_data_for_scvi_sctab(args)
 
@@ -401,46 +361,29 @@ def load_and_preprocess_data(args):
             count_evaluation_cell_counts(args, train_adata)
         return train_adata, valid_adata, test_adata
     
-    else: # new dataset
-        if args.h5ad_adata_file != None:
-            adata = sc.read_h5ad(args.h5ad_adata_file)
+    else: # new scVI dataset (e.g. balanced data), pre-split train/valid/test h5ad files
+        assert args.model_name == 'scvi', "scGen data must be pbmc, species or lps-hpoly"
+        print("Loading custom data")
+        train_adata = None
+        valid_adata = None
+        test_adata = None
 
-            if args.model_name == 'scgen':
-                assert args.adata_label_cell != None, "adata_label_cell should not be None"
-                assert args.adata_label_per != None, "adata_label_per should not be None"
-                assert args.adata_label_unper != None, "adata_label_unper should not be None"
-                assert args.train_data != None, "train_data should not be None."+ \
-                    "args.train_data should be a string concatenating cell groups from the " + \
-                    "args.h5ad_adata_file in the args.adata_label_cell field that are used for training, concatenated by ','"
-                assert args.test_data != None, "test_data should not be None. "+ \
-                    "args.test_data should be a string inclduing the cell group from the " + \
-                    "args.h5ad_adata_file in the args.adata_label_cell field that is exclueded durring training."
-
-                if args.train:
-                    adata = adjust_training_proportions(args, adata)
-            else:
-                # split the data into training and validation sets
-                
-                train_adata = None
-                valid_adata = None
-                test_adata = None
-
-                if args.train_adata_path is not None:
-                    # read the h5ad file from train_adata_path
-                    train_adata = ad.read_h5ad(args.train_adata_path)
-                    print('Loaded train_adata from:', args.train_adata_path)
-                    
-                if args.valid_adata_path is not None:
-                    # read the h5ad file from valid_adata_path
-                    valid_adata = ad.read_h5ad(args.valid_adata_path)
-                    print('Loaded valid_adata from:', args.valid_adata_path)
-                    
-                if args.test_adata_path is not None:
-                    # read the h5ad file from test_adata_path
-                    test_adata = ad.read_h5ad(args.test_adata_path)
-                    print('Loaded test_adata from:', args.test_adata_path)  
-                
-                return train_adata, valid_adata, test_adata
+        if args.train_adata_path is not None:
+            # read the h5ad file from train_adata_path
+            train_adata = ad.read_h5ad(args.train_adata_path)
+            print('Loaded train_adata from:', args.train_adata_path)
+            
+        if args.valid_adata_path is not None:
+            # read the h5ad file from valid_adata_path
+            valid_adata = ad.read_h5ad(args.valid_adata_path)
+            print('Loaded valid_adata from:', args.valid_adata_path)
+            
+        if args.test_adata_path is not None:
+            # read the h5ad file from test_adata_path
+            test_adata = ad.read_h5ad(args.test_adata_path)
+            print('Loaded test_adata from:', args.test_adata_path)
+        
+        return train_adata, valid_adata, test_adata
 
     return adata
 
