@@ -1,12 +1,9 @@
-from datetime import datetime
-from matplotlib import pyplot
 from scripts.utils import set_seed
 import numpy as np
 import random
 import torch
 import wandb
 import scvi
-import os
 
 
 class scAR:
@@ -14,43 +11,36 @@ class scAR:
                  train_adata,
                  valid_adata,
                  model_name='scvi',
-                 root='/',
                  seed=42,
-                 num_epoch=10,
-                 checkpoint=5,
+                 num_epoch=300,
+                 checkpoint=20,
                  AR=False,
-                 bins=10,
-                 smoothing_fac=0.001,
-                 data=None,
-                 id=None,
-                 batch_size=32,
-                 debug=False,
-                 lr=0.001,
-                 n_latent=10,
-                 out_path=None): 
+                 bins=100,
+                 smoothing_fac=0.0001,
+                 batch_size=4096,
+                 lr=0.00005,
+                 n_latent=64,
+                 run_dir=None): 
         """Initialize scAR object.
         
         Args:
             train_adata (AnnData): AnnData object containing training data
             valid_adata (AnnData): AnnData object containing validation data
             model_name (str, optional): Name of the model. Defaults to 'scvi'.
-            root (str, optional): Root directory. Defaults to '/'.
             seed (int, optional): Random seed. Defaults to 42.
-            num_epoch (int, optional): Number of epochs for training. Defaults to 10.
-            checkpoint (int, optional): Checkpoint for saving model. Defaults to 5.
+            num_epoch (int, optional): Number of epochs for training. Defaults to 300.
+            checkpoint (int, optional): Checkpoint for saving model. Defaults to 20.
             AR (bool, optional): AR technique enabled or not. Defaults to False.
-            bins (int, optional): Number of bins for histogram. Defaults to 10.
-            smoothing_fac (float, optional): Smoothing factor for histogram. Defaults to 0.001.
-            data (str, optional): Data name. Defaults to None.
-            id (str, optional): ID for the model. Defaults to None.
-            batch_size (int, optional): Batch size. Defaults to 32.
-            debug (bool, optional): Debug mode enabled or not. Defaults to False.
-            lr (float, optional): Learning rate. Defaults to 0.001.
-            n_latent (int, optional): Number of latent dimensions. Defaults to 10."""
+            bins (int, optional): Number of bins for histogram. Defaults to 100.
+            smoothing_fac (float, optional): Smoothing factor for histogram. Defaults to 0.0001.
+            batch_size (int, optional): Batch size. Defaults to 4096.
+            lr (float, optional): Learning rate. Defaults to 0.00005.
+            n_latent (int, optional): Number of latent dimensions. Defaults to 64.
+            run_dir (str, optional): Run directory (scripts/utils.py::run_dir) for the
+                checkpoints and loss curves. Defaults to None."""
         self.train_adata = train_adata
         self.valid_adata = valid_adata
         self.model_name = model_name
-        self.root = root
         self.seed = seed
         self.num_epoch = num_epoch
         self.checkpoint = checkpoint
@@ -64,10 +54,7 @@ class scAR:
         
         # scgen parameters
         self.n_latent = n_latent
-        self.data = data
-        self.id = id
-        self.debug = debug
-        self.out_path = out_path
+        self.run_dir = run_dir
         
         # parameters to be updated during training
         self.model = None
@@ -114,7 +101,10 @@ class scAR:
     def update_resampling_weights(self, z): 
         """Updates the sampling probabilities for cells within a batch based on the maximum of
         latent variables' probablities.
-        source: https://goodboychan.github.io/python/tensorflow/mit/2021/02/27/Debiasing.html
+        Adapted from MIT 6.S191 Lab 2 (DB-VAE), MIT License,
+        © MIT Introduction to Deep Learning, http://introtodeeplearning.com
+        (https://github.com/MITDeepLearning/introtodeeplearning/commit/9e6df30),
+        via https://goodboychan.github.io/python/tensorflow/mit/2021/02/27/Debiasing.html
             
         Args:
             z (torch.Tensor): Latent variables."""
@@ -186,12 +176,17 @@ class scAR:
         
         if self.model_name == 'scvi':
 
+            old_model = self.model
             scvi.model.SCVI.prepare_query_anndata(adata, self.model)
             query_model = scvi.model.SCVI.load_query_data(
                 adata.copy(),
                 self.model,
                 unfrozen=True)
             self.model = query_model
+            # scvi keeps every model's AnnData in class-level stores; drop the previous
+            # epoch's model so its AnnData copy can be freed (no effect on training)
+            scvi.model.SCVI._setup_adata_manager_store.pop(old_model.adata_manager.adata_uuid, None)
+            scvi.model.SCVI._per_instance_manager_store.pop(old_model.id, None)
 
         return
             
@@ -268,37 +263,23 @@ class scAR:
         ## save the best model
         if self.valid_loss_elbo_list[-1] < self.best_loss:
             print("Saving the best model")
-            self.model.save(
-                self.out_path+self.data+"/seed"+str(self.seed) + \
-                '/'+self.id+"-best", overwrite=True)
+            self.model.save(self.run_dir+'best', overwrite=True)
             self.best_loss = self.valid_loss_elbo_list[-1]
             self.best_epoch = epoch
         
         if epoch % self.checkpoint == 0:
-            self.model.save(self.out_path+self.data+ \
-                "/seed"+str(self.seed)+'/'+self.id+"-epoch"+ \
-                str(epoch),
-                overwrite=True)
+            self.model.save(self.run_dir+'epoch'+str(epoch), overwrite=True)
                 
             ## save the model at the end of eacg epoch
-            self.model.save(
-                self.out_path+self.data+"/seed"+str(self.seed) + \
-                '/'+self.id, overwrite=True)
+            self.model.save(self.run_dir+'last', overwrite=True)
         return
             
     def perform_final_documentation(self):
         """Perform final documentation."""
 
-        file = self.out_path+self.data+"/seed"+str(self.seed)+'/' + \
-            "{:%Y%m%d}".format(datetime.now())+'_'+self.id + \
-            '_valid_loss.csv'
-        np.savetxt(file, np.array(self.valid_loss_elbo_list, dtype=float), delimiter=',')
-
-        ## save the best epoch in the config file
-        with open(self.out_path+self.data +
-                "/seed"+str(self.seed)+'/config/'+
-                self.id+"_wandb_config.yaml", "a") as f:
-            f.write("best_epoch: "+str(self.best_epoch)+"\n")
+        # ELBO per epoch; the best epoch is written to config.json by train.py
+        np.savetxt(self.run_dir+'train_loss.csv', np.array(self.train_loss_elbo_list, dtype=float), delimiter=',')
+        np.savetxt(self.run_dir+'valid_loss.csv', np.array(self.valid_loss_elbo_list, dtype=float), delimiter=',')
 
         return
 
@@ -329,52 +310,11 @@ class scAR:
                     resampled_train_adata = self.resample_all_batches(w)
                     assert resampled_train_adata.shape[0] == self.train_adata.shape[0]
                         
-                    if self.debug:
-                        # plot the histogram of the resampling weights
-                        pyplot.figure()
-                        fig = pyplot.hist(2**w, bins=100) # could be 2**w
-                        pyplot.savefig(
-                            self.root+'/debug/'+self.id+'/w_hist_epoch'+str(epoch)+'.png',
-                            dpi=300, bbox_inches='tight')
-
-                        if os.path.exists(self.root+'/debug/' + \
-                            self.id+'/w_z_scvi.txt'):
-                            with open(self.root+'/debug/'+self.id + \
-                                '/w_z_scvi.txt', 'a') as f:
-                                f.write(str(epoch)+'\n')
-                                f.write('w[0:10]: '+str(w[0:10])+'\n')
-                                f.write('z[0:2]: '+str(z[0:2])+'\n')
-                                f.write('w min, max, mean: '+str(w.min())+', '+str(w.max())+', '+str(w.mean())+'\n')
-                                f.write('-'*100+'\n')
-                        else:
-                            with open(self.root+'/debug/' + \
-                                self.id +'/w_z_scvi.txt', 'w') as f:
-                                f.write(str(epoch)+'\n')
-                                f.write('w[0:10]: '+str(w[0:10])+'\n')
-                                f.write('z[0:2]: '+str(z[0:2])+'\n')
-                                f.write('w min, max, mean: '+str(w.min())+', '+str(w.max())+', '+str(w.mean())+'\n')
-                                f.write('-'*100+'\n')
-                                
                     adata = self.valid_adata.concatenate(resampled_train_adata).copy()
 
                 # load the model with the resampled data
                 self.load_pretrained_model(adata)
 
-            if self.debug:
-                # append the model parameters in a file with epoch number
-                if os.path.exists(self.root+'/debug/'+self.id+'/model_param.txt'):
-                    with open(self.root+'/debug/'+self.id+'/model_param.txt', 'a') as f:
-                        f.write(str(epoch)+'\n')
-                        for param in self.model.module.parameters():
-                            f.write(str(param)+'\n')
-                        f.write('-'*100+'\n')
-                else:
-                    with open(self.root+'/debug/'+self.id+'/model_param.txt', 'w') as f:
-                        f.write(str(epoch)+'\n')
-                        for param in self.model.module.parameters():
-                            f.write(str(param)+'\n')
-                        f.write('-'*100+'\n')
-            
             ## perform one training step 
             print("Training scVI epoch {}".format(epoch))
             self.train_one_epoch(train_size)
@@ -394,23 +334,6 @@ class scAR:
             
         self.perform_final_documentation()
 
-        # ## plot UMAP of the latent representation
-        # if not os.path.exists('figures/umap/'+self.data):
-        #     os.makedirs('figures/umap/'+self.data)
-            
-        # latent = self.model.get_latent_representation(self.train_adata)
-        # self.train_adata.obsm["X_scVI"] = latent
-
-        # sc.pp.neighbors(self.train_adata, use_rep="X_scVI")
-        # sc.tl.umap(self.train_adata, min_dist=0.3)
-
-        # sc.pl.umap(
-        #     self.train_adata,
-        #     color=["tissue_general"],
-        #     frameon=False,
-        #     save="/"+self.data+ \
-        #         '/'+self.id+".png",
-        # )
         print('--- scAR training completed ---')
         
         return
